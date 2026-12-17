@@ -659,6 +659,12 @@ func ExecuteAddonAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
+	// Authenticate to the add-on the same way ProxyAddonRequest does.
+	if token, err := addons.GetRegistrationTokenByAddonID(db.DB, id); err != nil {
+		log.Printf("⚠️  Action proxy to addon %d: token lookup: %v", id, err)
+	} else if token != "" {
+		proxyReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := addonClient.Do(proxyReq) // #nosec G107 G704 -- URL validated via buildAddonURL (scheme whitelist + ParseRequestURI)
 	if err != nil {
@@ -761,7 +767,9 @@ func ProxyAddonRequest(w http.ResponseWriter, r *http.Request) {
 	// authenticate this call. Without this the add-on would have to accept
 	// unauthenticated requests on its proxy path, allowing anyone with network
 	// access to the add-on to bypass vigil-core entirely.
-	if token, err := addons.GetRegistrationTokenByAddonID(db.DB, id); err == nil && token != "" {
+	if token, err := addons.GetRegistrationTokenByAddonID(db.DB, id); err != nil {
+		log.Printf("⚠️  Proxy request to addon %d: token lookup: %v", id, err)
+	} else if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
