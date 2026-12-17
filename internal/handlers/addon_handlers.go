@@ -659,6 +659,10 @@ func ExecuteAddonAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyReq.Header.Set("Content-Type", "application/json")
+	// Authenticate to the add-on the same way ProxyAddonRequest does.
+	if token, err := addons.GetRegistrationTokenByAddonID(db.DB, id); err == nil && token != "" {
+		proxyReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := addonClient.Do(proxyReq) // #nosec G107 G704 -- URL validated via buildAddonURL (scheme whitelist + ParseRequestURI)
 	if err != nil {
