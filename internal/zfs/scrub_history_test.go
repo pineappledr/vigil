@@ -47,7 +47,7 @@ func reportFrom(t *testing.T, d *sql.DB, stamp time.Time, scan ZFSAgentScan) int
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ProcessZFSReport(d, "Brain", raw); err != nil {
+	if err := ProcessZFSReportWithEvents(d, events.NewBus(), "Brain", raw); err != nil {
 		t.Fatal(err)
 	}
 	p, err := GetZFSPool(d, "Brain", "Storage")
@@ -72,7 +72,12 @@ func TestScrubHistory_CompletionClosesTheRunningRow(t *testing.T) {
 
 	running := ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-12-13 00:24:03"), DataExamined: 3672368836771}
 	done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21558, ProgressPct: 100}
-	report(t, d, running)
+	// Agents find "on " inside "Mon ", so a scan started on a Monday has an end.
+	onMonday := running
+	onMonday.EndTime = running.StartTime
+	if h := history(t, d, report(t, d, onMonday)); len(h) != 1 || !h[0].EndTime.IsZero() {
+		t.Fatalf("a running scrub has no end: %+v", h)
+	}
 	report(t, d, running)
 	report(t, d, done)
 	id := report(t, d, done)
@@ -246,6 +251,54 @@ func TestScrubHistory_ClockChangeInAnotherTimezone(t *testing.T) {
 	}
 }
 
+// The clock changes in the middle of the scrub.
+func TestScrubHistory_CompletionAfterAClockChange(t *testing.T) {
+	chicago := inChicago(t)
+	time.Local = time.UTC
+	d := zfsTestDB(t)
+	reportFrom(t, d, time.Date(2026, 11, 1, 0, 30, 0, 0, chicago),
+		ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-11-01 00:00:01")})
+	id := reportFrom(t, d, time.Date(2026, 11, 1, 6, 0, 0, 0, chicago),
+		ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-11-01 05:02:40"), Duration: 21759})
+	if h := history(t, d, id); len(h) != 1 || h[0].State != "finished" {
+		t.Errorf("want one finished row, got %+v", h)
+	}
+}
+
+// v3.9.4 stored the start of a running scrub as the host's wall clock.
+func TestScrubHistory_UpgradeDuringAScrub(t *testing.T) {
+	chicago := inChicago(t)
+	running := ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-12-13 00:24:03")}
+	done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21558}
+	for name, c := range map[string]struct{ server, host *time.Location }{
+		"UTC server":            {time.UTC, chicago},
+		"UTC server, host east": {time.UTC, time.FixedZone("", 2*3600)},
+		"UTC host":              {chicago, time.UTC},
+		"same zone":             {chicago, chicago},
+	} {
+		for _, reports := range [][]ZFSAgentScan{{running, running, done, done}, {done, done}} {
+			t.Run(name, func(t *testing.T) {
+				time.Local = c.server
+				d := zfsTestDB(t)
+				stamp := time.Date(2026, 12, 13, 7, 0, 0, 0, c.host)
+				id := reportFrom(t, d, stamp, ZFSAgentScan{Function: "none"})
+				if _, err := d.Exec(`INSERT INTO zfs_scrub_history (pool_id, hostname, pool_name, state, start_time, duration_secs, time_remaining)
+					VALUES (?, 'Brain', 'Storage', 'scanning', '2026-12-13 00:24:03', 0, 0)`, id); err != nil {
+					t.Fatal(err)
+				}
+				for _, scan := range reports {
+					reportFrom(t, d, stamp, scan)
+				}
+				h := history(t, d, id)
+				start := time.Date(2026, 12, 13, 0, 24, 3, 0, c.host)
+				if len(h) != 1 || h[0].State != "finished" || h[0].StartTime.Sub(start).Abs() > time.Second {
+					t.Errorf("want one finished row from %v, got %+v", start, h)
+				}
+			})
+		}
+	}
+}
+
 // Hourly scrubs of a small pool are not clock changes.
 func TestScrubHistory_HourlyScrubs(t *testing.T) {
 	inChicago(t)
@@ -283,7 +336,8 @@ func TestScrubHistory_ResilverOverADay(t *testing.T) {
 	id := report(t, d, ZFSAgentScan{Function: "resilver", EndTime: wall("2026-12-02 07:59:19")})
 
 	h := history(t, d, id)
-	if len(h) != 1 || h[0].State != "finished" || h[0].DurationSecs != 115159 {
+	if len(h) != 1 || h[0].State != "finished" || h[0].DurationSecs != 115159 ||
+		h[0].EndTime.Sub(h[0].StartTime) != 115159*time.Second {
 		t.Fatalf("want one finished resilver of 115159 s, got %+v", h)
 	}
 }

@@ -302,8 +302,10 @@ func processScrubHistory(db *sql.DB, poolID int64, hostname, poolName string, sc
 	if completesScan(lastScrub, scan, startTime) {
 		if scan.Duration == 0 { // agents cannot read durations over a day
 			scan.Duration = int64(scan.EndTime.Sub(lastScrub.StartTime).Seconds())
+		} else if !startedTogether(startTime, lastScrub.StartTime) {
+			lastScrub.StartTime = startTime // stored by v3.9.4
 		}
-		if err := completeScrubHistory(db, lastScrub.ID, scan); err != nil {
+		if err := completeScrubHistory(db, lastScrub.ID, lastScrub.StartTime, scan); err != nil {
 			log.Printf("⚠️  Failed to complete scrub history: %v", err)
 		}
 		return
@@ -345,7 +347,21 @@ func completesScan(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime tim
 		return !scan.EndTime.Before(lastScrub.StartTime)
 	}
 	// A later scan, if this one's end was never seen, started at another time.
-	return startTime.Sub(lastScrub.StartTime).Abs() <= scanStartSlack
+	return startedTogether(startTime, lastScrub.StartTime) || sameWallClock(startTime, lastScrub.StartTime)
+}
+
+func startedTogether(reported, stored time.Time) bool {
+	return reported.Sub(stored).Abs() <= scanStartSlack
+}
+
+// sameWallClock matches the start of a row stored up to v3.9.4, which held the
+// host's wall clock as if it were the server's.
+func sameWallClock(reported, stored time.Time) bool {
+	wall := func(t time.Time) time.Time {
+		_, offset := t.Zone()
+		return t.Add(time.Duration(offset) * time.Second)
+	}
+	return wall(reported).Sub(wall(stored.Local())).Abs() <= time.Minute
 }
 
 // sameTime compares a reported time with a stored one, as the database stores them.
@@ -372,7 +388,7 @@ func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime
 	}
 
 	if isScanRunning(scan.State) && isScanRunning(lastScrub.State) && scan.Function == lastScrub.ScanType &&
-		offByClockChange(scan.StartTime, lastScrub.StartTime) {
+		(offByClockChange(scan.StartTime, lastScrub.StartTime) || sameWallClock(scan.StartTime, lastScrub.StartTime)) {
 		return false
 	}
 

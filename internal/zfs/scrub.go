@@ -44,13 +44,13 @@ func InsertZFSScrubHistory(db *sql.DB, record *ZFSScrubHistory) (int64, error) {
 
 // completeScrubHistory closes a running row, keeping its start time and the
 // amount examined, which `zpool status` no longer reports once the scan ends.
-func completeScrubHistory(db *sql.DB, id int64, scan *ZFSAgentScan) error {
+func completeScrubHistory(db *sql.DB, id int64, start time.Time, scan *ZFSAgentScan) error {
 	_, err := db.Exec(`
 		UPDATE zfs_scrub_history
-		SET state = ?, end_time = ?, duration_secs = ?, errors_found = ?,
+		SET state = ?, start_time = ?, end_time = ?, duration_secs = ?, errors_found = ?,
 			bytes_repaired = ?, progress_pct = ?, time_remaining = 0
 		WHERE id = ?
-	`, scan.State, nullTimeString(scan.EndTime), scan.Duration, scan.ErrorsFound,
+	`, scan.State, nullTimeString(start), nullTimeString(scan.EndTime), scan.Duration, scan.ErrorsFound,
 		scan.BytesRepaired, scan.ProgressPct, id)
 	return err
 }
