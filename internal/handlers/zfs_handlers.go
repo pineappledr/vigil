@@ -16,6 +16,7 @@ type ZFSPoolWithCount struct {
 	zfs.ZFSPool
 	DeviceCount        int `json:"device_count"`
 	DaysSinceLastScrub int `json:"days_since_last_scrub"`
+	ScrubOverdueDays   int `json:"scrub_overdue_days"`
 }
 
 // ─── ZFS Pool Endpoints ──────────────────────────────────────────────────────
@@ -47,6 +48,7 @@ func ZFSPools(w http.ResponseWriter, r *http.Request) {
 
 	// Add device count for each pool (deduplicated by position)
 	response := make([]ZFSPoolWithCount, len(pools))
+	overdueDays := zfs.ScrubOverdueDays(db.DB)
 	for i, pool := range pools {
 		response[i].ZFSPool = pool
 		// Use CountZFSDisks which deduplicates by vdev_parent:vdev_index
@@ -56,6 +58,7 @@ func ZFSPools(w http.ResponseWriter, r *http.Request) {
 			count = 0
 		}
 		response[i].DeviceCount = count
+		response[i].ScrubOverdueDays = overdueDays
 
 		// Compute days since last scrub
 		if !pool.LastScanTime.IsZero() {
@@ -120,6 +123,7 @@ func ZFSPool(w http.ResponseWriter, r *http.Request) {
 		"datasets":              datasets,
 		"scrub_history":         scrubHistory,
 		"days_since_last_scrub": daysSinceLastScrub,
+		"scrub_overdue_days":    zfs.ScrubOverdueDays(db.DB),
 	}
 
 	JSONResponse(w, response)
