@@ -348,6 +348,14 @@ func completesScan(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime tim
 	return startTime.Sub(lastScrub.StartTime).Abs() <= scanStartSlack
 }
 
+// sameInstant compares a reported time with a stored one. A host outside the
+// server's timezone is read with its current offset, which is an hour off for times
+// before a clock change.
+func sameInstant(reported, stored time.Time) bool {
+	diff := reported.Sub(stored).Abs()
+	return diff == 0 || (diff == time.Hour && reported.Location() != time.Local)
+}
+
 // shouldRecordScrub determines if a scrub should be recorded as a new row
 func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime time.Time) bool {
 	// Skip scrubs with no useful timestamp at all
@@ -360,10 +368,15 @@ func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime
 		return true
 	}
 
+	if isScanRunning(scan.State) && isScanRunning(lastScrub.State) &&
+		scan.Function == lastScrub.ScanType && sameInstant(scan.StartTime, lastScrub.StartTime) {
+		return false
+	}
+
 	// Already recorded. Compared by end time because a start derived from the
 	// duration can be off by a second. Up to v3.9.4 the host's wall clock was
 	// stored as if it were the server's.
-	if !scan.EndTime.IsZero() && (scan.EndTime.Equal(lastScrub.EndTime) ||
+	if !scan.EndTime.IsZero() && (sameInstant(scan.EndTime, lastScrub.EndTime) ||
 		scan.EndTime.Format(timeFormat) == lastScrub.EndTime.Local().Format(timeFormat)) {
 		return false
 	}

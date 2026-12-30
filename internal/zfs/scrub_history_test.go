@@ -207,6 +207,52 @@ func TestScrubHistory_HostInAnotherTimezone(t *testing.T) {
 	}
 }
 
+// A report only carries the host's current offset, so after a clock change the
+// same scan reads an hour differently.
+func TestScrubHistory_ClockChangeInAnotherTimezone(t *testing.T) {
+	chicago := inChicago(t)
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("no tzdata")
+	}
+
+	t.Run("finished scan", func(t *testing.T) {
+		time.Local = time.UTC
+		d := zfsTestDB(t)
+		done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-10-11 06:36:32"), Duration: 22349}
+		reportFrom(t, d, time.Date(2026, 10, 11, 7, 0, 0, 0, chicago), done)
+		id := reportFrom(t, d, time.Date(2026, 11, 5, 7, 0, 0, 0, chicago), done)
+		if h := history(t, d, id); len(h) != 1 {
+			t.Errorf("want one row, got %+v", h)
+		}
+	})
+
+	// 02:24 in New York falls in the hour that Chicago repeats.
+	t.Run("running scan", func(t *testing.T) {
+		time.Local = chicago
+		d := zfsTestDB(t)
+		var id int64
+		for min := 30; min < 33; min++ {
+			id = reportFrom(t, d, time.Date(2026, 11, 1, 2, min, 0, 0, newYork),
+				ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-11-01 02:24:03")})
+		}
+		if h := history(t, d, id); len(h) != 1 {
+			t.Errorf("want one row, got %+v", h)
+		}
+	})
+
+	// Hourly scrubs of a small pool are not clock changes.
+	t.Run("an hour apart", func(t *testing.T) {
+		time.Local = chicago
+		d := zfsTestDB(t)
+		report(t, d, ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-01 01:00:02"), Duration: 2})
+		id := report(t, d, ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-01 02:00:02"), Duration: 2})
+		if h := history(t, d, id); len(h) != 2 {
+			t.Errorf("want two rows, got %+v", h)
+		}
+	})
+}
+
 // The agent was offline from the middle of one scrub to the end of the next.
 func TestScrubHistory_TwoScrubsAreNotFused(t *testing.T) {
 	inChicago(t)
