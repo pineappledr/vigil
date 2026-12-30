@@ -29,6 +29,7 @@ import (
 	"vigil/internal/settings"
 	"vigil/internal/smart"
 	"vigil/internal/wearout"
+	"vigil/internal/zfs"
 )
 
 // version is set at build time via -ldflags
@@ -91,6 +92,9 @@ func main() {
 	// Run extended schema migrations
 	if err := db.MigrateSchemaExtensions(db.DB); err != nil {
 		log.Printf("⚠️  Schema migration warning: %v", err)
+	}
+	if err := zfs.MergeScrubHistory(db.DB); err != nil {
+		log.Printf("⚠️  Scrub history merge warning: %v", err)
 	}
 
 	// Run agent authentication migration

@@ -213,15 +213,24 @@ func publishVdevErrorRecursive(bus *events.Bus, hostname, poolName string, dev Z
 	}
 }
 
+// ScrubOverdueDays is the age at which a scrub counts as overdue, for both the
+// alert and the UI colour.
+func ScrubOverdueDays(db *sql.DB) int {
+	return settings.GetInt(db, "zfs", "scrub_overdue_days", 14)
+}
+
 // publishScrubOverdueEvents fires a warning when the pool hasn't been
 // scrubbed within the configured number of days.
 func publishScrubOverdueEvents(bus *events.Bus, db *sql.DB, hostname string, pool ZFSAgentPool, poolID int64) {
-	overdueThreshold := settings.GetInt(db, "zfs", "scrub_overdue_days", 14)
+	overdueThreshold := ScrubOverdueDays(db)
 
 	lastScrub, err := GetLastScrub(db, poolID)
 	if err != nil || lastScrub == nil {
 		// No scrub history — don't alert for pools that have never been scrubbed
 		return
+	}
+	if lastScrub.EndTime.IsZero() {
+		return // still running
 	}
 
 	daysSince := int(time.Since(lastScrub.EndTime).Hours() / 24)

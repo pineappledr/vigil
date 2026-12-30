@@ -645,7 +645,7 @@ const ZFS = {
             </div>
 
             <div id="zfs-tab-overview" class="zfs-tab-content active">
-                ${this.renderOverviewTab(pool, capacity, state, topology, lastScrub, daysSinceScrub)}
+                ${this.renderOverviewTab(pool, capacity, state, topology, lastScrub, daysSinceScrub, detail.scrub_overdue_days)}
             </div>
 
             <div id="zfs-tab-devices" class="zfs-tab-content">
@@ -795,7 +795,7 @@ const ZFS = {
         return false;
     },
 
-    renderOverviewTab(pool, capacity, state, topology, lastScrub, daysSinceScrub) {
+    renderOverviewTab(pool, capacity, state, topology, lastScrub, daysSinceScrub, overdueDays) {
         const poolName = pool.name || pool.pool_name || 'Unknown';
         
         return `
@@ -871,7 +871,7 @@ const ZFS = {
                     ${daysSinceScrub !== undefined && daysSinceScrub >= 0 ? `
                     <div class="zfs-detail-row">
                         <span class="zfs-detail-label">Days Since Scrub</span>
-                        <span class="zfs-detail-value scrub-staleness-${this.getScrubStaleness(daysSinceScrub)}">${daysSinceScrub} day${daysSinceScrub !== 1 ? 's' : ''}</span>
+                        <span class="zfs-detail-value scrub-staleness-${this.getScrubStaleness(daysSinceScrub, overdueDays)}">${daysSinceScrub} day${daysSinceScrub !== 1 ? 's' : ''}</span>
                     </div>
                     ` : ''}
                     <div class="zfs-detail-row">
@@ -1230,7 +1230,7 @@ const ZFS = {
         if (scanState === 'finished' || scanState === 'completed') {
             if (daysSince !== undefined && daysSince >= 0) {
                 text = daysSince === 0 ? 'Scrubbed today' : `Last scrub: ${daysSince}d ago`;
-                staleness = this.getScrubStaleness(daysSince);
+                staleness = this.getScrubStaleness(daysSince, pool.scrub_overdue_days);
             } else {
                 const date = this.formatScrubDate(lastScanTime);
                 text = date !== 'Unknown' ? `Last: ${date}` : 'Completed';
@@ -1250,9 +1250,10 @@ const ZFS = {
         return { text, state: scanState, staleness, active };
     },
 
-    getScrubStaleness(days) {
-        if (days <= 7) return 'fresh';    // green
-        if (days <= 14) return 'aging';   // yellow
+    // overdueDays is the zfs/scrub_overdue_days setting, the same one that alerts.
+    getScrubStaleness(days, overdueDays = 14) {
+        if (days <= overdueDays / 2) return 'fresh';  // green
+        if (days <= overdueDays) return 'aging';      // yellow
         return 'overdue';                  // red
     },
 

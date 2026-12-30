@@ -126,6 +126,10 @@ func ProcessZFSReport(db *sql.DB, hostname string, zfsData json.RawMessage) erro
 
 // processPool handles a single pool from the agent report
 func processPool(db *sql.DB, hostname string, pool ZFSAgentPool) (int64, error) {
+	if pool.Scan != nil {
+		normalizeScan(pool.Scan)
+	}
+
 	// Build pool record
 	dbPool := &ZFSPool{
 		Hostname:       hostname,
@@ -250,23 +254,42 @@ func processDeviceRecursive(db *sql.DB, poolID int64, hostname, poolName string,
 	}
 }
 
-// processScrubHistory records scrub history if needed
+// normalizeScan fixes up what agents report: wall-clock times labelled UTC, and
+// no state for a finished resilver.
+func normalizeScan(scan *ZFSAgentScan) {
+	scan.StartTime = wallClock(scan.StartTime)
+	scan.EndTime = wallClock(scan.EndTime)
+	if scan.Function == "resilver" && scan.State == "" && !scan.EndTime.IsZero() && scan.Duration > 0 {
+		scan.State = "finished"
+	}
+}
+
+func isScanRunning(state string) bool {
+	return state == "scanning" || state == "in_progress"
+}
+
+// processScrubHistory keeps one row per scan: inserted when it is first seen,
+// completed when it ends.
 func processScrubHistory(db *sql.DB, poolID int64, hostname, poolName string, scan *ZFSAgentScan) {
 	if scan.Function == "" || scan.Function == "none" {
 		return
 	}
 
-	// Check if we should record this scrub
-	lastScrub, _ := GetLastScrub(db, poolID)
-	shouldRecord := shouldRecordScrub(lastScrub, scan)
-
-	if !shouldRecord {
-		return
-	}
-
+	// `zpool status` drops the start time once the scan ends.
 	startTime := scan.StartTime
 	if startTime.IsZero() && !scan.EndTime.IsZero() {
-		startTime = scan.EndTime // Use end time as fallback
+		startTime = scan.EndTime.Add(-time.Duration(scan.Duration) * time.Second)
+	}
+
+	lastScrub, _ := GetLastScrub(db, poolID)
+	if completesScan(lastScrub, scan) {
+		if err := completeScrubHistory(db, lastScrub.ID, scan); err != nil {
+			log.Printf("⚠️  Failed to complete scrub history: %v", err)
+		}
+		return
+	}
+	if !shouldRecordScrub(lastScrub, scan, startTime) {
+		return
 	}
 
 	record := &ZFSScrubHistory{
@@ -292,10 +315,18 @@ func processScrubHistory(db *sql.DB, poolID int64, hostname, poolName string, sc
 	}
 }
 
-// shouldRecordScrub determines if a scrub should be recorded
-func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan) bool {
+// completesScan reports whether scan is the end of the running scan in lastScrub.
+func completesScan(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan) bool {
+	return lastScrub != nil && isScanRunning(lastScrub.State) &&
+		scan.State != "" && !isScanRunning(scan.State) &&
+		scan.Function == lastScrub.ScanType &&
+		!scan.EndTime.IsZero() && !scan.EndTime.Before(lastScrub.StartTime)
+}
+
+// shouldRecordScrub determines if a scrub should be recorded as a new row
+func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan, startTime time.Time) bool {
 	// Skip scrubs with no useful timestamp at all
-	if scan.StartTime.IsZero() && scan.EndTime.IsZero() {
+	if startTime.IsZero() {
 		return false
 	}
 
@@ -304,25 +335,13 @@ func shouldRecordScrub(lastScrub *ZFSScrubHistory, scan *ZFSAgentScan) bool {
 		return true
 	}
 
-	// State changed to finished - record completion
-	if scan.State == "finished" && lastScrub.State != "finished" {
-		return true
+	// Already recorded. Compared by end time because a start derived from the
+	// duration can be off by a second.
+	if !scan.EndTime.IsZero() && scan.EndTime.Equal(lastScrub.EndTime) {
+		return false
 	}
 
-	// New scrub started (different start time or end time)
-	scanTime := scan.StartTime
-	if scanTime.IsZero() {
-		scanTime = scan.EndTime
-	}
-	lastTime := lastScrub.StartTime
-	if lastTime.IsZero() {
-		lastTime = lastScrub.EndTime
-	}
-	if !scanTime.IsZero() && !lastTime.IsZero() && scanTime.After(lastTime) {
-		return true
-	}
-
-	return false
+	return startTime.After(lastScrub.StartTime)
 }
 
 // processDatasets handles incoming dataset data from an agent report
