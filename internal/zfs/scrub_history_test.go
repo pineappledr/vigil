@@ -33,15 +33,28 @@ func wall(s string) time.Time {
 	return t
 }
 
+// report ingests a scan sent by a host in the server's own timezone.
 func report(t *testing.T, d *sql.DB, scan ZFSAgentScan) int64 {
+	t.Helper()
+	return reportFrom(t, d, time.Now(), scan)
+}
+
+func reportFrom(t *testing.T, d *sql.DB, stamp time.Time, scan ZFSAgentScan) int64 {
 	t.Helper()
 	pool := mirror("sda2", "sdb2")
 	pool.Scan = &scan
-	id, err := processPool(d, "Brain", pool)
+	raw, err := json.Marshal(ZFSAgentReport{Available: true, Timestamp: stamp, Pools: []ZFSAgentPool{pool}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return id
+	if err := ProcessZFSReport(d, "Brain", raw); err != nil {
+		t.Fatal(err)
+	}
+	p, err := GetZFSPool(d, "Brain", "Storage")
+	if err != nil || p == nil {
+		t.Fatal(p, err)
+	}
+	return p.ID
 }
 
 func history(t *testing.T, d *sql.DB, poolID int64) []ZFSScrubHistory {
@@ -58,7 +71,7 @@ func TestScrubHistory_CompletionClosesTheRunningRow(t *testing.T) {
 	d := zfsTestDB(t)
 
 	running := ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-12-13 00:24:03"), DataExamined: 3672368836771}
-	done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21559, ProgressPct: 100}
+	done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21558, ProgressPct: 100}
 	report(t, d, running)
 	report(t, d, running)
 	report(t, d, done)
@@ -69,7 +82,7 @@ func TestScrubHistory_CompletionClosesTheRunningRow(t *testing.T) {
 		t.Fatalf("one scrub must be one row, got %d: %+v", len(h), h)
 	}
 	got := h[0]
-	if got.State != "finished" || got.DurationSecs != 21559 || got.DataExamined != 3672368836771 {
+	if got.State != "finished" || got.DurationSecs != 21558 || got.DataExamined != 3672368836771 {
 		t.Errorf("row not completed: %+v", got)
 	}
 	if want := time.Date(2026, 12, 13, 0, 24, 3, 0, loc); !got.StartTime.Equal(want) {
@@ -113,13 +126,112 @@ func TestScrubHistory_ResilverIsNotMergedIntoAScrub(t *testing.T) {
 	inChicago(t)
 	d := zfsTestDB(t)
 
-	report(t, d, ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-09-24 10:00:00")})
-	report(t, d, ZFSAgentScan{Function: "resilver", State: "scanning", StartTime: wall("2026-09-24 17:09:07")})
+	report(t, d, ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-09-24 17:00:00")})
 	id := report(t, d, ZFSAgentScan{Function: "resilver", EndTime: wall("2026-09-24 17:27:08"), Duration: 1081})
 
 	h := history(t, d, id)
 	if len(h) != 2 || h[0].ScanType != "resilver" || h[0].State != "finished" || h[1].State != "scanning" {
 		t.Fatalf("unexpected history: %+v", h)
+	}
+}
+
+// "scrub paused since P / scrub started on S / 0B repaired, 18% done" reaches the
+// server as finished, with start = P and end = S.
+func TestScrubHistory_PauseKeepsTheRealResult(t *testing.T) {
+	loc := inChicago(t)
+	d := zfsTestDB(t)
+
+	running := ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-12-13 00:24:03")}
+	report(t, d, running)
+	id := report(t, d, ZFSAgentScan{Function: "scrub", State: "finished", ProgressPct: 18.46,
+		StartTime: wall("2026-12-13 02:00:00"), EndTime: wall("2026-12-13 00:24:03"), Duration: -5757})
+	// Agents find "on " inside "Mon ", so a pause on a Monday has start = end.
+	report(t, d, ZFSAgentScan{Function: "scrub", State: "finished",
+		StartTime: wall("2026-12-14 02:00:00"), EndTime: wall("2026-12-14 02:00:00")})
+	if h := history(t, d, id); len(h) != 1 || h[0].State != "scanning" {
+		t.Fatalf("a pause must not close the scrub: %+v", h)
+	}
+	if pool, _ := GetZFSPool(d, "Brain", "Storage"); pool.ScanState != "paused" {
+		t.Errorf("pool scan state = %q, want paused", pool.ScanState)
+	}
+	report(t, d, running)
+	report(t, d, ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 09:00:00"), Duration: 30957, ErrorsFound: 2})
+
+	h := history(t, d, id)
+	if len(h) != 1 || h[0].DurationSecs != 30957 || h[0].ErrorsFound != 2 ||
+		!h[0].EndTime.Equal(time.Date(2026, 12, 13, 9, 0, 0, 0, loc)) {
+		t.Fatalf("real result lost: %+v", h)
+	}
+}
+
+// Each host's times are read in its own timezone, whatever the server's.
+func TestScrubHistory_HostInAnotherTimezone(t *testing.T) {
+	chicago := inChicago(t)
+	done := ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21559}
+	for name, c := range map[string]struct{ server, host *time.Location }{
+		"UTC host":              {chicago, time.UTC},
+		"UTC server":            {time.UTC, chicago},
+		"neither is UTC":        {chicago, time.FixedZone("", 9*3600)},
+		"both in the same zone": {chicago, chicago},
+	} {
+		t.Run(name, func(t *testing.T) {
+			time.Local = c.server
+			d := zfsTestDB(t)
+			stamp := time.Date(2026, 12, 13, 7, 0, 0, 0, c.host)
+			id := reportFrom(t, d, stamp, ZFSAgentScan{Function: "none"})
+			want := time.Date(2026, 12, 13, 6, 23, 22, 0, c.host)
+
+			// v3.9.4 already stored this scrub, with the host's wall clock.
+			if _, err := d.Exec(`INSERT INTO zfs_scrub_history (pool_id, hostname, pool_name, state, start_time, end_time, duration_secs, time_remaining)
+				VALUES (?, 'Brain', 'Storage', 'finished', '2026-12-13 06:23:22', '2026-12-13 06:23:22', 21559, 0)`, id); err != nil {
+				t.Fatal(err)
+			}
+			reportFrom(t, d, stamp, done)
+			if h := history(t, d, id); len(h) != 1 {
+				t.Fatalf("upgrade duplicated the last scrub: %+v", h)
+			}
+
+			d.Exec("DELETE FROM zfs_scrub_history")
+			// One second off the duration, as zpool rounds.
+			reportFrom(t, d, stamp, ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-12-13 00:24:02")})
+			reportFrom(t, d, stamp, done)
+			reportFrom(t, d, stamp, done)
+			h := history(t, d, id)
+			if len(h) != 1 || !h[0].EndTime.Equal(want) {
+				t.Errorf("history = %+v, want one row ending %v", h, want)
+			}
+			if p, _ := GetZFSPool(d, "Brain", "Storage"); !p.LastScanTime.Equal(want) {
+				t.Errorf("last scan = %v, want %v", p.LastScanTime, want)
+			}
+		})
+	}
+}
+
+// The agent was offline from the middle of one scrub to the end of the next.
+func TestScrubHistory_TwoScrubsAreNotFused(t *testing.T) {
+	inChicago(t)
+	d := zfsTestDB(t)
+
+	report(t, d, ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: wall("2026-11-08 00:24:03")})
+	id := report(t, d, ZFSAgentScan{Function: "scrub", State: "finished", EndTime: wall("2026-12-13 06:23:22"), Duration: 21559})
+
+	h := history(t, d, id)
+	if len(h) != 2 || h[0].State != "finished" || h[1].State != "scanning" {
+		t.Fatalf("want two separate scrubs, got %+v", h)
+	}
+}
+
+// Agents cannot read "in 1 days 07:59:19", so a long scan has no duration.
+func TestScrubHistory_ResilverOverADay(t *testing.T) {
+	inChicago(t)
+	d := zfsTestDB(t)
+
+	report(t, d, ZFSAgentScan{Function: "resilver", State: "scanning", StartTime: wall("2026-12-01 00:00:00")})
+	id := report(t, d, ZFSAgentScan{Function: "resilver", EndTime: wall("2026-12-02 07:59:19")})
+
+	h := history(t, d, id)
+	if len(h) != 1 || h[0].State != "finished" || h[0].DurationSecs != 115159 {
+		t.Fatalf("want one finished resilver of 115159 s, got %+v", h)
 	}
 }
 
@@ -131,10 +243,16 @@ func TestMergeScrubHistory_LegacyRows(t *testing.T) {
 	// As v3.9.4 wrote them, from a real install.
 	for _, r := range [][]any{
 		{"scrub", "finished", "2026-06-12 23:28:26", "2026-06-12 23:28:26", 19630, 0},
+		{"scrub", "scanning", "2026-07-01 00:00:00", nil, 0, 100}, // its end was never seen
+		{"scrub", "finished", "2026-08-01 06:05:57", "2026-08-01 06:05:57", 21957, 0},
 		{"scrub", "scanning", "2026-09-22 09:00:45", nil, 0, 4211129534382},
 		{"scrub", "finished", "2026-09-22 15:25:41", "2026-09-22 15:25:41", 23096, 0},
 		{"resilver", "scanning", "2026-09-22 16:07:25", nil, 0, 4211129534382},
 		{"resilver", "", "2026-09-22 16:30:50", "2026-09-22 16:30:50", 1405, 0},
+		{"scrub", "scanning", "2026-10-01 00:00:00", nil, 0, 100}, // cut short by a resilver
+		{"resilver", "", "2026-10-01 00:30:00", "2026-10-01 00:30:00", 1200, 0},
+		{"scrub", "scanning", "2026-11-08 00:24:02", nil, 0, 100}, // followed by a row in the new format
+		{"scrub", "finished", "2026-11-08 00:50:00", "2026-11-08 06:50:00", 21600, 0},
 		{"scrub", "scanning", "2026-12-13 00:24:03", nil, 0, 3672368836771},
 	} {
 		if _, err := d.Exec(`INSERT INTO zfs_scrub_history
@@ -156,8 +274,14 @@ func TestMergeScrubHistory_LegacyRows(t *testing.T) {
 		examined               int64
 	}{
 		{"scrub", "scanning", "2026-12-13 00:24:03", 3672368836771}, // still running: untouched
+		{"scrub", "finished", "2026-11-08 00:50:00", 0},
+		{"scrub", "scanning", "2026-11-08 00:24:02", 100},
+		{"resilver", "finished", "2026-10-01 00:10:00", 0},
+		{"scrub", "scanning", "2026-10-01 00:00:00", 100},
 		{"resilver", "finished", "2026-09-22 16:07:25", 4211129534382},
 		{"scrub", "finished", "2026-09-22 09:00:45", 4211129534382},
+		{"scrub", "finished", "2026-08-01 00:00:00", 0},
+		{"scrub", "scanning", "2026-07-01 00:00:00", 100},
 		{"scrub", "finished", "2026-06-12 18:01:16", 0},
 	}
 	if len(h) != len(want) {
@@ -198,5 +322,11 @@ func TestScrubOverdue_NotWhileScrubbing(t *testing.T) {
 	publish(ZFSAgentScan{Function: "scrub", State: "scanning", StartTime: time.Now().Add(-time.Hour).UTC()})
 	if overdue != 1 {
 		t.Errorf("a running scrub must not be reported as overdue")
+	}
+	// Pool recreated under the same name while its last row was still open.
+	d.Exec("UPDATE zfs_scrub_history SET start_time = ? WHERE state = 'scanning'", time.Now().AddDate(0, 0, -20).Format(timeFormat))
+	publish(ZFSAgentScan{Function: "none", State: "none"})
+	if overdue != 2 {
+		t.Errorf("a row that never closed must not mute the alert, got %d", overdue)
 	}
 }

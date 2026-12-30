@@ -1229,7 +1229,9 @@ const ZFS = {
         let active = false;
         if (scanState === 'finished' || scanState === 'completed') {
             if (daysSince !== undefined && daysSince >= 0) {
-                text = daysSince === 0 ? 'Scrubbed today' : `Last scrub: ${daysSince}d ago`;
+                const resilver = scanFunction === 'resilver';
+                text = daysSince === 0 ? (resilver ? 'Resilvered today' : 'Scrubbed today')
+                    : `Last ${resilver ? 'resilver' : 'scrub'}: ${daysSince}d ago`;
                 staleness = this.getScrubStaleness(daysSince, pool.scrub_overdue_days);
             } else {
                 const date = this.formatScrubDate(lastScanTime);

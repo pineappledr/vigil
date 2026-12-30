@@ -65,6 +65,12 @@ func MergeScrubHistory(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 
+	if _, err := tx.Exec(`
+		UPDATE zfs_scrub_history SET state = 'finished'
+		WHERE scan_type = 'resilver' AND state = '' AND end_time IS NOT NULL`); err != nil {
+		return fmt.Errorf("fix resilver states: %w", err)
+	}
+
 	// The finished row is always the next one of the same pool.
 	rows, err := tx.Query(`
 		SELECT s.id, f.id
@@ -75,7 +81,9 @@ func MergeScrubHistory(db *sql.DB) error {
 			AND f.state NOT IN ('scanning', 'in_progress')
 			AND f.scan_type = s.scan_type
 			AND f.start_time = f.end_time
-	`)
+			AND (f.duration_secs = 0 OR ABS(strftime('%s', f.end_time) - f.duration_secs
+				- strftime('%s', s.start_time)) <= ?)
+	`, int64(scanStartSlack.Seconds()))
 	if err != nil {
 		return fmt.Errorf("query split scrub rows: %w", err)
 	}
@@ -97,8 +105,7 @@ func MergeScrubHistory(db *sql.DB) error {
 		if _, err := tx.Exec(`
 			UPDATE zfs_scrub_history
 			SET (state, end_time, duration_secs, errors_found, bytes_repaired, progress_pct, time_remaining) = (
-				SELECT CASE state WHEN '' THEN 'finished' ELSE state END,
-					end_time, duration_secs, errors_found, bytes_repaired, progress_pct, 0
+				SELECT state, end_time, duration_secs, errors_found, bytes_repaired, progress_pct, 0
 				FROM zfs_scrub_history WHERE id = ?)
 			WHERE id = ?`, p[1], p[0]); err != nil {
 			return fmt.Errorf("merge scrub row %d: %w", p[1], err)

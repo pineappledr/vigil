@@ -26,6 +26,7 @@ func ProcessZFSReportWithEvents(db *sql.DB, bus *events.Bus, hostname string, zf
 	if !report.Available || len(report.Pools) == 0 {
 		return nil
 	}
+	report.normalizeScans()
 
 	poolIDs := make(map[string]int64) // pool name -> pool ID
 	for _, pool := range report.Pools {
@@ -229,11 +230,12 @@ func publishScrubOverdueEvents(bus *events.Bus, db *sql.DB, hostname string, poo
 		// No scrub history — don't alert for pools that have never been scrubbed
 		return
 	}
-	if lastScrub.EndTime.IsZero() {
-		return // still running
+	lastTime := lastScrub.EndTime
+	if lastTime.IsZero() { // still running
+		lastTime = lastScrub.StartTime
 	}
 
-	daysSince := int(time.Since(lastScrub.EndTime).Hours() / 24)
+	daysSince := int(time.Since(lastTime).Hours() / 24)
 	if daysSince > overdueThreshold {
 		bus.Publish(events.Event{
 			Type:     events.ZFSScrubOverdue,

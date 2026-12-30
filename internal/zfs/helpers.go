@@ -20,20 +20,29 @@ func parseNullTime(ns sql.NullString) time.Time {
 	}
 	for _, layout := range []string{time.RFC3339, timeFormat, "2006-01-02 15:04:05.999999999-07:00"} {
 		if t, err := time.Parse(layout, ns.String); err == nil {
-			return wallClock(t).UTC()
+			return wallClock(t, time.Local).UTC()
 		}
 	}
 	return time.Time{}
 }
 
-// wallClock re-reads a zone-less time that was labelled UTC as server-local time.
-// Agents parse `zpool status` that way too, so the server's TZ must match the
-// host's. A time with a real offset is left alone.
-func wallClock(t time.Time) time.Time {
+// wallClock re-reads a zone-less time that was labelled UTC as a time in loc. A
+// time with a real offset is left alone.
+func wallClock(t time.Time, loc *time.Location) time.Time {
 	if _, offset := t.Zone(); offset != 0 || t.IsZero() {
 		return t
 	}
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+}
+
+// hostZone is the timezone of the host that stamped a report. JSON only carries the
+// offset, so the server's own zone is used when it agrees: that one knows about DST.
+func hostZone(reported time.Time) *time.Location {
+	_, host := reported.Zone()
+	if _, server := reported.In(time.Local).Zone(); host == server {
+		return time.Local
+	}
+	return time.FixedZone("", host)
 }
 
 func nullTimeString(t time.Time) interface{} {
